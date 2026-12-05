@@ -98,6 +98,22 @@ ARG VLLM_IMAGE=vllm/vllm-openai:v0.29.0
 # principal (versoes de FlashInfer e CUDA-ponto divergem entre as duas).
 ARG FLASH_NEXT_VLLM_IMAGE=vllm/vllm-openai:qwen38-flash-next
 
+# Qwen4-35B-A3B (arquitetura nova, "Qwen4MoeForConditionalGeneration" /
+# model_type qwen4_moe — hibrido Gated DeltaNet + Qwen Sparse Attention + MoE,
+# com uma tabela de n-gram offloaded pra RAM do host, MTP nativo e tokenizer
+# proprio via trust_remote_code). Lancado em dez/2026, SEM suporte em nenhuma
+# release numerada do vLLM ainda — so nesta imagem de preview dedicada, que a
+# propria Qwen publica e referencia em recipes.vllm.ai/Qwen/Qwen4-35B-A3B.
+# Mesmo padrao do Flash-Next: stage "qwen4-vllm" abaixo so pra COPY, dist-
+# packages isolado na imagem final, wrapper proprio (vllm-qwen4).
+#
+# ATENCAO — a receita oficial usa --kv-cache-dtype nvfp4, que exige tensor
+# cores de 5a geracao (Blackwell: B200/B300/GB200). Numa H100 (Hopper, 4a
+# geracao) isso falha no boot — troque para --kv-cache-dtype fp8 no
+# config.yaml, como todo o resto da casa. Ver o bloco de exemplo no fim deste
+# arquivo.
+ARG QWEN4_VLLM_IMAGE=vllm/vllm-openai:qwen4
+
 # ---------------------------------------------------------------------------
 # Runtimes adicionais — todos opcionais, todos ligados por default.
 #
@@ -206,6 +222,12 @@ RUN set -eux; \
 # imagem so, sem Docker-outside-of-Docker.
 # ---------------------------------------------------------------------------
 FROM ${FLASH_NEXT_VLLM_IMAGE} AS flash-next-vllm
+
+# ---------------------------------------------------------------------------
+# Estagio 2b-2: filesystem da imagem de preview do Qwen4, so pra COPY.
+# Mesma logica do stage acima — ver o comentario de QWEN4_VLLM_IMAGE.
+# ---------------------------------------------------------------------------
+FROM ${QWEN4_VLLM_IMAGE} AS qwen4-vllm
 
 # ---------------------------------------------------------------------------
 # Estagio 2c: llama.cpp, whisper.cpp e audio.cpp (familia ggml, CUDA)
@@ -628,6 +650,53 @@ RUN set -eux; \
 # em vez de "vllm serve" na entrada do modelo qwen3.8-flash-next — o
 # wrapper so fica pronto pra ser usado, ele nao muda nada no config.yaml
 # sozinho.
+
+# -----------------------------------------------------------------------------
+# 3c) vLLM experimental do Qwen4 — ISOLADO, mesmo padrao do Flash-Next (3b)
+#
+# So dist-packages, pelo mesmo motivo: torch/flashinfer modernos embutem as
+# proprias libs CUDA no wheel. O wrapper so troca o PYTHONPATH pra resolver
+# "import vllm" pro dist-packages desta imagem em vez do vLLM principal.
+# -----------------------------------------------------------------------------
+COPY --from=qwen4-vllm /usr/local/lib/python3.12/dist-packages /opt/vllm-qwen4/dist-packages
+
+RUN set -eux; \
+    printf '%s\n' \
+      '#!/bin/bash' \
+      '# Roda o vLLM experimental (build de preview com suporte a Qwen4MoeForConditionalGeneration)' \
+      '# isolado do vLLM principal da imagem. Uso: igual ao "vllm serve", so' \
+      '# trocando o nome do comando.' \
+      '#   vllm-qwen4 serve Qwen/Qwen4-35B-A3B-FP8 --port ${PORT} ...' \
+      'set -euo pipefail' \
+      'export PYTHONPATH="/opt/vllm-qwen4/dist-packages${PYTHONPATH:+:$PYTHONPATH}"' \
+      'export PYTHONNOUSERSITE=1' \
+      'exec python3 -m vllm.entrypoints.cli.main "$@"' \
+      > /usr/local/bin/vllm-qwen4; \
+    chmod +x /usr/local/bin/vllm-qwen4
+
+# Checagem estatica, sem GPU: confirma que "import vllm" sob o wrapper
+# resolve pro dist-packages isolado (nao pro vLLM 0.29.0 do sistema) e que o
+# registry desta copia reconhece a arquitetura nova — o motivo de toda essa
+# ginastica. Se isso falhar, o build para aqui em vez de descobrir em
+# producao, minutos antes do "model architecture not supported" de sempre.
+RUN set -eux; \
+    QWEN4_VLLM_VER=$(PYTHONPATH=/opt/vllm-qwen4/dist-packages PYTHONNOUSERSITE=1 python3 -c "import vllm; print(vllm.__version__)"); \
+    echo "vllm (qwen4, isolado): $QWEN4_VLLM_VER"; \
+    case "$QWEN4_VLLM_VER" in \
+      0.29.0|0.28.0) echo "FALHA: import resolveu pro vLLM do sistema ($QWEN4_VLLM_VER), nao pro isolado — PYTHONPATH nao esta shadowing" >&2; exit 1 ;; \
+    esac; \
+    PYTHONPATH=/opt/vllm-qwen4/dist-packages PYTHONNOUSERSITE=1 python3 -c "from vllm.model_executor.models.registry import ModelRegistry; m=ModelRegistry.get_supported_archs(); import sys; sys.exit(0) if any('Qwen4' in a for a in m) else sys.exit('FALHA: nenhuma arquitetura Qwen4* registrada nesta copia do vLLM — a imagem apontada em QWEN4_VLLM_IMAGE pode nao ser a de preview esperada')"; \
+    echo "OK: arquitetura Qwen4Moe* reconhecida"; \
+    grep -q "VLLM_USE_RUST_FRONTEND" /opt/vllm-qwen4/dist-packages/vllm/envs.py \
+      && echo "OK: VLLM_USE_RUST_FRONTEND presente (a receita oficial liga isso antes de servir)" \
+      || echo "AVISO: VLLM_USE_RUST_FRONTEND nao encontrado nesta copia — confira se ainda e exigido pela receita atual" >&2; \
+    echo "=== vllm-qwen4 verificado (arquitetura registrada) ==="
+
+# NAO RESOLVIDO POR ESTE BUILD: o config.yaml ainda precisa chamar
+# "vllm-qwen4 serve" em vez de "vllm serve" no modelo qwen4-35b-a3b, com
+# --trust-remote-code (tokenizer proprio), --kv-cache-dtype fp8 (NAO nvfp4 —
+# ver a nota em QWEN4_VLLM_IMAGE no topo do arquivo) e VLLM_USE_RUST_FRONTEND=1
+# no env. O wrapper so fica pronto pra ser usado.
 
 # -----------------------------------------------------------------------------
 # 4) llama-swap (fork, compilado nos estagios 1+2 — UI embutida)
