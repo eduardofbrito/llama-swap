@@ -233,6 +233,17 @@ FROM ${FLASH_NEXT_VLLM_IMAGE} AS flash-next-vllm
 # ---------------------------------------------------------------------------
 FROM ${QWEN4_VLLM_IMAGE} AS qwen4-vllm
 
+# Headers C do 3.14 empacotados num tar: o Triton compila o driver.c dele
+# com gcc em runtime (-I/usr/include/python3.14) e sem Python.h o EngineCore
+# morre no profiling do encoder de visao. O tar pega tambem o diretorio
+# multiarch (pyconfig.h em /usr/include/<triplet>/python3.14 no Debian) se
+# existir, coisa que um COPY de caminho fixo nao consegue fazer opcional.
+RUN set -eu; \
+    cd /; \
+    test -f usr/include/python3.14/Python.h \
+      || { echo "FALHA: Python.h do 3.14 nao existe nesta imagem" >&2; exit 1; }; \
+    tar -cf /py314-include.tar usr/include/python3.14 $(ls -d usr/include/*/python3.14 2>/dev/null || true)
+
 # ---------------------------------------------------------------------------
 # Estagio 2c: llama.cpp, whisper.cpp e audio.cpp (familia ggml, CUDA)
 #
@@ -692,6 +703,16 @@ RUN set -eux; \
 COPY --from=qwen4-vllm /usr/bin/python3.14 /usr/bin/python3.14
 COPY --from=qwen4-vllm /usr/lib/python3.14 /usr/lib/python3.14
 COPY --from=qwen4-vllm /usr/local/lib/python3.14/dist-packages /usr/local/lib/python3.14/dist-packages
+COPY --from=qwen4-vllm /py314-include.tar /tmp/py314-include.tar
+
+# Mesma compilacao que o Triton faz no primeiro kernel (driver.c inclui
+# Python.h), so que sem linkar libcuda — que so existe com GPU no runtime.
+RUN set -eux; \
+    tar -C / -xf /tmp/py314-include.tar; \
+    rm -f /tmp/py314-include.tar; \
+    printf '#include <Python.h>\nint main(void){return 0;}\n' \
+      | gcc -fsyntax-only -x c -I/usr/include/python3.14 -; \
+    echo "OK: Python.h do 3.14 compila com o gcc desta imagem"
 
 RUN set -eux; \
     printf '%s\n' \
