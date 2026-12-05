@@ -104,8 +104,12 @@ ARG FLASH_NEXT_VLLM_IMAGE=vllm/vllm-openai:qwen38-flash-next
 # proprio via trust_remote_code). Lancado em dez/2026, SEM suporte em nenhuma
 # release numerada do vLLM ainda — so nesta imagem de preview dedicada, que a
 # propria Qwen publica e referencia em recipes.vllm.ai/Qwen/Qwen4-35B-A3B.
-# Mesmo padrao do Flash-Next: stage "qwen4-vllm" abaixo so pra COPY, dist-
-# packages isolado na imagem final, wrapper proprio (vllm-qwen4).
+# Stage "qwen4-vllm" abaixo so pra COPY, como no Flash-Next — mas o
+# ISOLAMENTO em si e mais pesado: esta imagem roda em Python 3.14 (a
+# principal e 3.12), entao nao basta sombrear o dist-packages via PYTHONPATH
+# (extensao compilada pra 3.14 nao carrega num interprete 3.12). O wrapper
+# vllm-qwen4 roda o /usr/bin/python3.14 copiado da imagem de preview, nao o
+# python3 principal. Ver o comentario no COPY mais abaixo (passo 3c).
 #
 # ATENCAO — a receita oficial usa --kv-cache-dtype nvfp4, que exige tensor
 # cores de 5a geracao (Blackwell: B200/B300/GB200). Numa H100 (Hopper, 4a
@@ -652,45 +656,73 @@ RUN set -eux; \
 # sozinho.
 
 # -----------------------------------------------------------------------------
-# 3c) vLLM experimental do Qwen4 — ISOLADO, mesmo padrao do Flash-Next (3b)
+# 3c) vLLM experimental do Qwen4 — ISOLADO, mas NAO do mesmo jeito do
+# Flash-Next (3b).
 #
-# So dist-packages, pelo mesmo motivo: torch/flashinfer modernos embutem as
-# proprias libs CUDA no wheel. O wrapper so troca o PYTHONPATH pra resolver
-# "import vllm" pro dist-packages desta imagem em vez do vLLM principal.
+# Confirmado na imagem de verdade (docker run + sysconfig, nao suposicao): o
+# Flash-Next usa o MESMO Python da imagem principal (3.12), entao sombrear so
+# o dist-packages via PYTHONPATH bastava. A imagem do Qwen4 roda em PYTHON
+# 3.14 (deadsnakes) — um binario DIFERENTE, com sua propria ABI de extensoes
+# compiladas (torch, flashinfer, os kernels do proprio vLLM). PYTHONPATH
+# aponta o interpretador 3.12 principal pros arquivos certos, mas ele nao
+# consegue CARREGAR extensoes .so compiladas pra 3.14 — e foi exatamente
+# isso que quebrou: o import caiu de volta pro vLLM 0.29.0 do sistema.
+#
+# Por isso aqui copiamos o interpretador 3.14 INTEIRO (binario + stdlib +
+# site-packages), para os MESMOS caminhos absolutos que ele ja ocupa na
+# imagem de origem:
+#   /usr/bin/python3.14                        binario (sem libpython.so
+#                                               separada — estatica, confirmado)
+#   /usr/lib/python3.14                        stdlib + lib-dynload
+#   /usr/local/lib/python3.14/dist-packages    site-packages (confirmado via
+#                                               sysconfig.get_path("platlib"))
+# Preservando os caminhos, o proprio python3.14 acha a stdlib (prefixo
+# derivado do caminho do binario) e o site-packages (descoberta padrao do
+# site.py do Debian pra /usr/local/lib/pythonX/dist-packages) sem precisar
+# de PYTHONHOME nem PYTHONPATH — roda igual rodaria na imagem original.
+#
+# RISCO RESIDUAL (nao verificavel sem subir num host com GPU): as duas
+# imagens sao Ubuntu 24.04 com o mesmo glibc (2.39, confirmado), mas as
+# extensoes de stdlib do 3.14 (_ssl, _hashlib, _ctypes etc., em lib-dynload)
+# linkam dinamicamente contra libssl/libffi/zlib do SISTEMA — se a imagem
+# principal (v0.29.0, Python 3.12, CUDA 13.0.2) tiver versoes dessas libs
+# incompativeis com o que o 3.14 (CUDA 13.2.1) espera, a checagem abaixo
+# falha no build com um traceback do Python, nao em producao.
 # -----------------------------------------------------------------------------
-COPY --from=qwen4-vllm /usr/local/lib/python3.12/dist-packages /opt/vllm-qwen4/dist-packages
+COPY --from=qwen4-vllm /usr/bin/python3.14 /usr/bin/python3.14
+COPY --from=qwen4-vllm /usr/lib/python3.14 /usr/lib/python3.14
+COPY --from=qwen4-vllm /usr/local/lib/python3.14/dist-packages /usr/local/lib/python3.14/dist-packages
 
 RUN set -eux; \
     printf '%s\n' \
       '#!/bin/bash' \
-      '# Roda o vLLM experimental (build de preview com suporte a Qwen4MoeForConditionalGeneration)' \
-      '# isolado do vLLM principal da imagem. Uso: igual ao "vllm serve", so' \
-      '# trocando o nome do comando.' \
+      '# Roda o vLLM experimental (build de preview com suporte a' \
+      '# Qwen4MoeForConditionalGeneration) no interprete 3.14 copiado da' \
+      '# imagem de preview — NAO o python3 (3.12) principal desta imagem,' \
+      '# que nao consegue carregar as extensoes compiladas do 3.14.' \
       '#   vllm-qwen4 serve Qwen/Qwen4-35B-A3B-FP8 --port ${PORT} ...' \
       'set -euo pipefail' \
-      'export PYTHONPATH="/opt/vllm-qwen4/dist-packages${PYTHONPATH:+:$PYTHONPATH}"' \
-      'export PYTHONNOUSERSITE=1' \
-      'exec python3 -m vllm.entrypoints.cli.main "$@"' \
+      'exec /usr/bin/python3.14 -m vllm.entrypoints.cli.main "$@"' \
       > /usr/local/bin/vllm-qwen4; \
     chmod +x /usr/local/bin/vllm-qwen4
 
-# Checagem estatica, sem GPU: confirma que "import vllm" sob o wrapper
-# resolve pro dist-packages isolado (nao pro vLLM 0.29.0 do sistema) e que o
-# registry desta copia reconhece a arquitetura nova — o motivo de toda essa
-# ginastica. Se isso falhar, o build para aqui em vez de descobrir em
-# producao, minutos antes do "model architecture not supported" de sempre.
+# Checagem com GPU NENHUMA, mas rodando o interprete 3.14 de verdade (nao o
+# 3.12 principal): confirma que ele importa vllm sozinho — sem PYTHONPATH,
+# sem truque — e que o registry desta copia reconhece a arquitetura nova. Se
+# a stdlib copiada estiver incompleta (um modulo de lib-dynload que faltou)
+# ou se libssl/libffi do sistema nao forem compativeis, falha aqui, com o
+# traceback do Python dizendo exatamente o que faltou — nao em producao,
+# minutos antes do "model architecture not supported" de sempre.
 RUN set -eux; \
-    QWEN4_VLLM_VER=$(PYTHONPATH=/opt/vllm-qwen4/dist-packages PYTHONNOUSERSITE=1 python3 -c "import vllm; print(vllm.__version__)"); \
-    echo "vllm (qwen4, isolado): $QWEN4_VLLM_VER"; \
-    case "$QWEN4_VLLM_VER" in \
-      0.29.0|0.28.0) echo "FALHA: import resolveu pro vLLM do sistema ($QWEN4_VLLM_VER), nao pro isolado — PYTHONPATH nao esta shadowing" >&2; exit 1 ;; \
-    esac; \
-    PYTHONPATH=/opt/vllm-qwen4/dist-packages PYTHONNOUSERSITE=1 python3 -c "from vllm.model_executor.models.registry import ModelRegistry; m=ModelRegistry.get_supported_archs(); import sys; sys.exit(0) if any('Qwen4' in a for a in m) else sys.exit('FALHA: nenhuma arquitetura Qwen4* registrada nesta copia do vLLM — a imagem apontada em QWEN4_VLLM_IMAGE pode nao ser a de preview esperada')"; \
+    /usr/bin/python3.14 --version; \
+    QWEN4_VLLM_VER=$(/usr/bin/python3.14 -c "import vllm; print(vllm.__version__)"); \
+    echo "vllm (qwen4, python3.14 isolado): $QWEN4_VLLM_VER"; \
+    /usr/bin/python3.14 -c "from vllm.model_executor.models.registry import ModelRegistry; m=ModelRegistry.get_supported_archs(); import sys; sys.exit(0) if any('Qwen4' in a for a in m) else sys.exit('FALHA: nenhuma arquitetura Qwen4* registrada nesta copia do vLLM — a imagem apontada em QWEN4_VLLM_IMAGE pode nao ser a de preview esperada')"; \
     echo "OK: arquitetura Qwen4Moe* reconhecida"; \
-    grep -q "VLLM_USE_RUST_FRONTEND" /opt/vllm-qwen4/dist-packages/vllm/envs.py \
+    grep -q "VLLM_USE_RUST_FRONTEND" /usr/local/lib/python3.14/dist-packages/vllm/envs.py \
       && echo "OK: VLLM_USE_RUST_FRONTEND presente (a receita oficial liga isso antes de servir)" \
       || echo "AVISO: VLLM_USE_RUST_FRONTEND nao encontrado nesta copia — confira se ainda e exigido pela receita atual" >&2; \
-    echo "=== vllm-qwen4 verificado (arquitetura registrada) ==="
+    echo "=== vllm-qwen4 verificado (interprete 3.14 funcional, arquitetura registrada) ==="
 
 # NAO RESOLVIDO POR ESTE BUILD: o config.yaml ainda precisa chamar
 # "vllm-qwen4 serve" em vez de "vllm serve" no modelo qwen4-35b-a3b, com
